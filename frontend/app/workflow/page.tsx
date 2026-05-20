@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, Suspense } from "react"
 import { useRouter } from "next/navigation"
 import { ArrowLeft, Loader2, FolderTree, RotateCw } from "lucide-react"
 import { FileTree, type FileNode } from "@/components/workflow/file-tree"
@@ -61,7 +61,9 @@ export default function WorkflowPage() {
 
   return (
     <div className="h-dvh bg-background flex overflow-hidden">
-      <LeftSidebar isOpen={leftSidebarOpen} onToggle={() => setLeftSidebarOpen(!leftSidebarOpen)} />
+      <Suspense>
+        <LeftSidebar isOpen={leftSidebarOpen} onToggle={() => setLeftSidebarOpen(!leftSidebarOpen)} />
+      </Suspense>
 
       <div className="flex-1 flex flex-col overflow-hidden bg-white font-sans relative z-10">
         {/* Header */}
