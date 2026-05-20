@@ -72,7 +72,34 @@ PATCH_DECISION = {"status": "idle", "message": "No patch decision recorded yet."
 
 
 # Default workspace: env var > home directory
-_DEFAULT_WORKSPACE = os.getenv("WORKSPACE_PATH", str(Path.home()))
+def _resolve_default_workspace() -> str:
+    """Pick a sensible workspace root for the agent.
+
+    Order of preference:
+      1. ``$WORKSPACE_PATH`` if it points at an existing directory.
+      2. ``$PWD`` if the server was started from inside an existing directory
+         that is *not* the user's home (so we don't accidentally let the agent
+         loose on the whole home folder).
+      3. ``~/.sharrowkin/workspace`` (created if missing) as a safe sandbox.
+    """
+    env_ws = os.getenv("WORKSPACE_PATH", "").strip()
+    if env_ws and os.path.isdir(env_ws):
+        return env_ws
+
+    cwd = os.getcwd()
+    home = str(Path.home())
+    if cwd and os.path.isdir(cwd) and os.path.abspath(cwd) != os.path.abspath(home):
+        return cwd
+
+    sandbox = Path.home() / ".sharrowkin" / "workspace"
+    try:
+        sandbox.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return str(sandbox)
+
+
+_DEFAULT_WORKSPACE = _resolve_default_workspace()
 
 
 class SettingsState:
@@ -123,7 +150,7 @@ def update_settings(req: SettingsUpdateRequest):
     return {"status": "success", "workspace_path": SETTINGS.workspace_path}
 
 
-import urllib.parse as _urllib_parse
+import urllib.parse
 
 
 @app.post("/api/git/connect")
@@ -157,7 +184,11 @@ def connect_git(req: ConnectRepoRequest):
         if req.token:
             parsed = urllib.parse.urlparse(repo_url)
             if parsed.scheme == "https" and "github.com" in parsed.netloc:
-                netloc = f"{req.username}:{req.token}@github.com" if req.username else f"{req.token}@github.com"
+                netloc = (
+                    f"{req.username}:{req.token}@github.com"
+                    if req.username
+                    else f"{req.token}@github.com"
+                )
                 clone_url = parsed._replace(netloc=netloc).geturl()
                 
         # Run git clone if it doesn't exist
@@ -721,36 +752,133 @@ def create_doc(request: CreateDocRequest) -> dict[str, object]:
         return {"status": "error", "message": str(e)}
 
 
+# Directories never walked by the workspace tree endpoint.
+_WORKSPACE_TREE_BLOCKLIST = {
+    "node_modules",
+    "__pycache__",
+    "venv",
+    ".venv",
+    "env",
+    ".env",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+    ".cache",
+    ".git",
+    ".idea",
+    ".vscode",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+}
+
+# Safety caps so the endpoint never OOMs the backend on a huge workspace.
+_WORKSPACE_TREE_MAX_DEPTH = 4
+_WORKSPACE_TREE_MAX_ENTRIES_PER_DIR = 500
+_WORKSPACE_TREE_MAX_TOTAL_NODES = 5_000
+
+
 @app.get("/api/workspace/tree")
-def get_workspace_tree():
-    def build_tree(dir_path: Path):
-        tree = []
+def get_workspace_tree(
+    path: str | None = None,
+    depth: int = _WORKSPACE_TREE_MAX_DEPTH,
+):
+    """Return a bounded, frontend-friendly snapshot of the workspace tree.
+
+    The legacy implementation walked the entire filesystem from ``$HOME`` with
+    no depth or node cap, which could OOM the backend or stall the UI for
+    several seconds. This version:
+
+    * accepts an explicit ``path`` query string (falls back to the configured
+      workspace);
+    * limits depth to ``depth`` (capped at ``_WORKSPACE_TREE_MAX_DEPTH``);
+    * caps total entries per directory and total nodes overall;
+    * sets ``truncated: true`` on any folder we deliberately stopped expanding.
+    """
+
+    requested = Path(path).expanduser() if path else Path(SETTINGS.workspace_path)
+    try:
+        workspace = requested.resolve(strict=False)
+    except Exception:
+        workspace = requested
+
+    if not workspace.exists() or not workspace.is_dir():
+        return {
+            "status": "error",
+            "message": f"Workspace path does not exist or is not a directory: {workspace}",
+            "name": workspace.name or str(workspace),
+            "path": str(workspace),
+            "type": "folder",
+            "children": [],
+        }
+
+    safe_depth = max(1, min(int(depth or 1), _WORKSPACE_TREE_MAX_DEPTH))
+    counter = {"nodes": 0}
+
+    def build_tree(dir_path: Path, current_depth: int) -> tuple[list[dict], bool]:
+        nodes: list[dict] = []
+        truncated_here = False
         try:
-            for item in sorted(dir_path.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
-                if item.name.startswith(".") and item.name != ".github":
-                    continue
-                if item.name in ("node_modules", "__pycache__", "venv", ".venv", "dist", "build"):
-                    continue
-                
-                node = {
-                    "id": str(item),
-                    "name": item.name,
-                    "type": "folder" if item.is_dir() else "file",
-                    "path": str(item)
-                }
-                if item.is_dir():
-                    node["children"] = build_tree(item)
-                tree.append(node)
-        except Exception:
-            pass
-        return tree
-        
-    workspace = Path(SETTINGS.workspace_path)
+            entries = sorted(
+                dir_path.iterdir(),
+                key=lambda x: (not x.is_dir(), x.name.lower()),
+            )
+        except (PermissionError, FileNotFoundError, OSError):
+            return nodes, truncated_here
+
+        if len(entries) > _WORKSPACE_TREE_MAX_ENTRIES_PER_DIR:
+            entries = entries[:_WORKSPACE_TREE_MAX_ENTRIES_PER_DIR]
+            truncated_here = True
+
+        for item in entries:
+            if counter["nodes"] >= _WORKSPACE_TREE_MAX_TOTAL_NODES:
+                truncated_here = True
+                break
+
+            if item.name.startswith(".") and item.name != ".github":
+                continue
+            if item.name in _WORKSPACE_TREE_BLOCKLIST:
+                continue
+
+            counter["nodes"] += 1
+            try:
+                is_dir = item.is_dir()
+            except OSError:
+                continue
+
+            node: dict[str, object] = {
+                "id": str(item),
+                "name": item.name,
+                "type": "folder" if is_dir else "file",
+                "path": str(item),
+            }
+
+            if is_dir:
+                if current_depth + 1 < safe_depth:
+                    child_nodes, child_truncated = build_tree(item, current_depth + 1)
+                    node["children"] = child_nodes
+                    if child_truncated:
+                        node["truncated"] = True
+                else:
+                    # We deliberately stop here; the UI can request the subtree later.
+                    node["children"] = []
+                    node["truncated"] = True
+
+            nodes.append(node)
+
+        return nodes, truncated_here
+
+    children, root_truncated = build_tree(workspace, 0)
+
     return {
-        "name": workspace.name,
+        "name": workspace.name or str(workspace),
         "path": str(workspace),
         "type": "folder",
-        "children": build_tree(workspace)
+        "children": children,
+        "truncated": root_truncated,
+        "depth": safe_depth,
+        "node_count": counter["nodes"],
     }
 
 
